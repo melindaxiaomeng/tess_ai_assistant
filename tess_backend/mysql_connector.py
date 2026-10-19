@@ -590,8 +590,10 @@ class MysqlDataConnector:
     def _campaign_meta(self, cids) -> dict:
         """批量取 campaign 的 (name, status, cap, monthly_cap, click_cap)，按 str(campaign_id) 索引。
 
-        cap 类字段用于回答「cap 跑满没」；注意 campaign 表**无 budget(预算) 字段**，
-        「预算降了」在数据层面无法判定，需如实告知。
+        业务上 **cap 就是预算、预算就是 cap**，二者同一概念，campaign 表没有独立的 budget 列。
+        cap/monthly_cap/click_cap 即预算上限，用于回答「预算降了没 / cap 跑满了没」：
+        上限值 vs 窗口内实际 conversions/clicks 可判「cap 跑满（预算触顶）」；
+        若要判「预算是否被人为调低」需对比历史 cap 序列，而当前快照只有当下上限（无历史），这点需如实说明。
         """
         cids = [c for c in cids if c]
         if not cids:

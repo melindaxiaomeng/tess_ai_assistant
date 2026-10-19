@@ -1752,7 +1752,7 @@ def _build_user_prompt(analysis_type: str, ctx: dict) -> str:
         "publisher_deepdive": "以下是 Publisher 渠道目录与扣量/质量率数据，请对比各渠道质量风险（reject/q1/q2 扣量、回传缺口），指出需核查的渠道。",
         "scaling_capacity": "以下是近 7 日各 Campaign 利润/Margin 与各自的 Cap 设置，请评估哪些 Campaign 有放量空间（盈利高 Margin 但 Cap 偏低）、哪些 Cap 被浪费（亏损仍挂 Cap）。",
         "campaign_detail": "以下是单个 Campaign 的配置、质量时序、CTIT/ETIT 分布与指标趋势，请做微观下钻分析（漏斗/事件质量/放量空间）。",
-        "advertiser_deepdive": "以下是广告主档案、旗下 Campaign 的窗口营收/利润快照（revenue/payout/profit 来自 report_hour_new 真实营收字段，非月结算账单 report_month）与日 KPI 趋势。campaigns_snapshot 含每个 Campaign 的 cap/monthly_cap/click_cap 上限值，可与窗口内实际 conversions/clicks 对比判断「cap 是否跑满」。注意：campaign 表**没有 budget(预算) 字段**，因此「预算降了」无法从数据判定——只能回答 cap 维度，并如实说明预算维度缺失、不可判定。请分析该广告主本月为何下降（流量/转化效率/停投/cap 触顶），并明确区分「可判定（含数据）」与「不可判定（数据缺失）」两类结论。",
+        "advertiser_deepdive": "以下是广告主档案、旗下 Campaign 的窗口营收/利润快照（revenue/payout/profit 来自 report_hour_new 真实营收字段，非月结算账单 report_month）与日 KPI 趋势。campaigns_snapshot 含每个 Campaign 的 cap/monthly_cap/click_cap 上限值——注意业务上 **cap 就是预算、预算就是 cap**，二者是同一概念，不要说「没有 budget 字段」。可用这些上限值对比窗口内实际 conversions/clicks 判「cap 是否跑满（预算是否触顶）」；若要判「预算是否被人为调低」，需要历史 cap 序列对比，而当前快照只有当下上限（无历史），这点需如实说明不可直接判定，但不要把 cap 说成不存在。请分析该广告主本月为何下降（流量/转化效率/停投/cap 触顶/预算收紧），并明确区分「可判定（含数据）」与「不可判定（数据缺失）」两类结论。",
         "traffic_policy_check": "以下是该渠道/活动的映射、替换与屏蔽规则，请核查流量策略配置是否完整、是否存在风险。",
         "kpi_compare": "以下是该 Campaign 的指标趋势与同期对比，请分析波动原因与环比变化。",
         "campaign_ranking": "以下是各 Campaign 的环比涨跌榜（rising/falling，字段含 campaign_id、campaign_name、revenue、revenue_change、profit_change）。"
