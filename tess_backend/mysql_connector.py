@@ -588,7 +588,11 @@ class MysqlDataConnector:
         }
 
     def _campaign_meta(self, cids) -> dict:
-        """批量取 campaign 的 (name, status)，按 str(campaign_id) 索引。"""
+        """批量取 campaign 的 (name, status, cap, monthly_cap, click_cap)，按 str(campaign_id) 索引。
+
+        cap 类字段用于回答「cap 跑满没」；注意 campaign 表**无 budget(预算) 字段**，
+        「预算降了」在数据层面无法判定，需如实告知。
+        """
         cids = [c for c in cids if c]
         if not cids:
             return {}
@@ -597,11 +601,26 @@ class MysqlDataConnector:
         except (TypeError, ValueError):
             ids = tuple(cids)
         ph = ",".join(["%s"] * len(ids))
-        rows = self._query(f"SELECT id, name, status FROM campaign WHERE id IN ({ph})", ids)
-        return {str(r["id"]): {"name": r.get("name"), "status": r.get("status")} for r in rows}
+        rows = self._query(
+            f"SELECT id, name, status, cap, monthly_cap, click_cap "
+            f"FROM campaign WHERE id IN ({ph})", ids)
+        return {
+            str(r["id"]): {
+                "name": r.get("name"),
+                "status": r.get("status"),
+                "cap": self._f(r.get("cap")),
+                "monthly_cap": self._f(r.get("monthly_cap")),
+                "click_cap": self._f(r.get("click_cap")),
+            }
+            for r in rows
+        }
 
     def _month_closed_totals(self, aid, closed_yms: list) -> dict:
-        """report_month 已结月聚合：campaign_id -> {revenue, payout, conversions}。"""
+        """report_month 已结月聚合：campaign_id -> {revenue, payout, conversions}。
+
+        仅用于**历史已结月**排名——那是月结算账单，权威且快（~0.2s）。当前月（未结账）
+        report_month 无行，绝不拿它当本月营收源（那是错误前提，应改用 report_hour_new）。
+        """
         if not closed_yms:
             return {}
         lo, hi = min(closed_yms), max(closed_yms)
@@ -649,51 +668,23 @@ class MysqlDataConnector:
             for r in rows
         }
 
-    def _campaign_daily_kpi(self, params: dict) -> dict:
-        """模拟 GET /advertisers/campaign-daily-kpi：旗下 Campaign 快照（含状态名）。
-
-        用 report_hour_new 取「窗口内活跃 campaign」（DISTINCT campaign_id，比全量聚合快得多），
-        再 LEFT JOIN campaign 取 status → campaign_status_name。营收/payout 走 report_month
-        已结月（缺口月/当前月为近似，仅作兜底；快照营收实际由 /report 汇总提供，见下）。
-        """
-        aid = params.get("advertiser_id")
-        ds = params.get("date_start")
-        de = params.get("date_end")
-        if not aid or not ds or not de:
-            return {"campaigns": [], "total": {}}
-        # 1) 全量 campaign 名单：report_month 已结月（按 advertiser_id 索引，~0.2s）。
-        act_rows = self._query_across(
-            "SELECT DISTINCT campaign_id FROM report_month WHERE advertiser_id=%s", (aid,))
-        act_ids = sorted({str(r["campaign_id"]) for r in act_rows})
-        if not act_ids:
-            return {"campaigns": [], "total": {}}
-        # 2) 历史排名锚点：取最近 3 个已结月营收。本月（进行月）report_month 无行，必须用历史月
-        #   做排名，否则全部 campaign 营收=0 导致上层排序选不出头部（症状：广告主下钻「数据不足」）。
-        recent_rows = self._query_across(
-            "SELECT DISTINCT date FROM report_month WHERE advertiser_id=%s ORDER BY date DESC LIMIT 3", (aid,))
-        recent = [int(r["date"]) for r in recent_rows if r.get("date")]
-        mtot = self._month_closed_totals(aid, recent)
-        # 3) 只对头部 top-200 用 report_hour_new 回填本月真实营收（campaign_id IN 走索引，极快）。
-        #    直接对全量 4872 个 IN 回填实测 >30s 超时；限定 top-200 既快又保证本月活跃头部有真实值。
-        ranked = sorted(mtot.items(), key=lambda kv: self._f(kv[1].get("revenue")), reverse=True)
-        top_ids = [cid for cid, _ in ranked[:200]]
-        if not top_ids:  # 历史无已结月（全新广告主）→ 退回全量名单前 200，避免完全空
-            top_ids = act_ids[:200]
-        fill = self._hour_fill(top_ids, ds, de)
-        meta = self._campaign_meta(top_ids)
-
+    def _build_daily_kpi(self, top_ids, fill, fallback, meta) -> dict:
+        """按给定 campaign 名单构建快照（共享逻辑）。revenue/payout 优先 fill(report_hour_new)，
+        缺失时回退 fallback(report_month 历史)；clicks 仅 fill 有。cap 字段来自 campaign 表 meta。"""
         campaigns = []
-        tot_rev = tot_pay = 0.0
+        tot_rev = tot_pay = tot_clk = tot_conv = 0.0
         for cid in top_ids:
-            m = meta.get(cid, {})
             f = fill.get(cid) or {}
-            # 本月真实营收优先；无（本月无活动）则用历史已结月营收作近似，仅用于排序参考
-            rev = self._f(f.get("revenue")) or self._f(mtot.get(cid, {}).get("revenue"))
-            pay = self._f(f.get("payout")) or self._f(mtot.get(cid, {}).get("payout"))
-            conv = self._f(f.get("conversions")) or self._f(mtot.get(cid, {}).get("conversions"))
+            fb = fallback.get(cid) or {}
+            m = meta.get(cid, {})
+            rev = self._f(f.get("revenue")) or self._f(fb.get("revenue"))
+            pay = self._f(f.get("payout")) or self._f(fb.get("payout"))
             clk = self._f(f.get("clicks"))
+            conv = self._f(f.get("conversions")) or self._f(fb.get("conversions"))
             tot_rev += rev
             tot_pay += pay
+            tot_clk += clk
+            tot_conv += conv
             campaigns.append({
                 "campaign_id": int(cid) if str(cid).isdigit() else cid,
                 "name": m.get("name"),
@@ -703,19 +694,74 @@ class MysqlDataConnector:
                 "profit": round(rev - pay, 4),
                 "clicks": int(clk),
                 "conversions": int(conv),
+                "cap": m.get("cap"),
+                "monthly_cap": m.get("monthly_cap"),
+                "click_cap": m.get("click_cap"),
                 "total": {
                     "revenue": round(rev, 4), "payout": round(pay, 4),
                     "profit": round(rev - pay, 4), "clicks": int(clk), "conversions": int(conv),
                 },
             })
+        aid = (fallback or {}).get("__aid") or (meta or {}).get("__aid")
         return {
             "advertiser_id": aid,
             "total": {
                 "revenue": round(tot_rev, 4), "payout": round(tot_pay, 4),
-                "profit": round(tot_rev - tot_pay, 4), "clicks": 0, "conversions": 0,
+                "profit": round(tot_rev - tot_pay, 4),
+                "clicks": int(tot_clk), "conversions": int(tot_conv),
             },
             "campaigns": campaigns,
         }
+
+    def _campaign_daily_kpi(self, params: dict) -> dict:
+        """广告主旗下 Campaign 当前窗口营收快照。
+
+        混合策略（关键修正）：
+        - **历史已结月**：report_month 是月结算账单，已结月权威且快（~0.2s），直接取名单+营收。
+        - **当前月（未结账）**：report_month 无行，绝不能用它算「本月营收」（错误前提，原 bug）。
+          改用 campaign 表按 advertiser_id 取 Active 名单（索引，~0.1s）+ report_hour_new 的
+          revenue 字段按 campaign_id IN 聚合真实营收（~1.5s，走索引）。
+        """
+        aid = params.get("advertiser_id")
+        ds = params.get("date_start")
+        de = params.get("date_end")
+        if not aid or not ds or not de:
+            return {"campaigns": [], "total": {}}
+        yms = self._ym_range(ds, de)
+        cur = self._current_ym()
+        closed = [y for y in yms if y < cur]
+        if closed:
+            # 历史已结月：report_month 权威且快
+            act_rows = self._query_across(
+                "SELECT DISTINCT campaign_id FROM report_month WHERE advertiser_id=%s", (aid,))
+            act_ids = sorted({str(r["campaign_id"]) for r in act_rows})
+            if not act_ids:
+                return {"campaigns": [], "total": {}}
+            mtot = self._month_closed_totals(aid, closed)
+            ranked = sorted(mtot.items(), key=lambda kv: self._f(kv[1].get("revenue")), reverse=True)
+            top_ids = [cid for cid, _ in ranked[:200]] or act_ids[:200]
+            fill = self._hour_fill(top_ids, ds, de)  # 仅 top-200 回填 clicks（report_month 无）
+            meta = self._campaign_meta(top_ids)
+            meta["__aid"] = aid
+            return self._build_daily_kpi(top_ids, fill, mtot, meta)
+        # 当前月（未结账）：campaign 表 Active 名单 + report_hour_new 真实营收
+        try:
+            aid_int = int(aid)
+        except (TypeError, ValueError):
+            aid_int = aid
+        rows = self._query(
+            "SELECT id FROM campaign WHERE advertiser_id=%s AND status=1", (aid_int,))
+        act_ids = [str(r["id"]) for r in rows]
+        if not act_ids:
+            return {"campaigns": [], "total": {}}
+        fill = self._hour_fill(act_ids, ds, de)
+        if not fill:
+            return {"campaigns": [], "total": {}}
+        ranked = sorted(fill.items(), key=lambda kv: self._f(kv[1].get("revenue")), reverse=True)
+        top_ids = [cid for cid, _ in ranked[:200]]
+        meta = self._campaign_meta(top_ids)
+        meta["__aid"] = aid
+        return self._build_daily_kpi(top_ids, fill, {}, meta)
 
     def _report(self, params: dict) -> dict:
         """模拟 GET /report：按 dimensions 分发到汇总或日明细。"""
@@ -822,38 +868,17 @@ class MysqlDataConnector:
             logger.exception("_report_month failed: %s", e)
             return {"items": [], "total_data": {}}
 
-    def _agg_campaigns_by_advertiser(self, aid, ds, de) -> list:
-        """混合策略：report_month 已结月排名 + report_hour_new 回填 top-N 完整窗口。
-
-        返回按营收降序的 campaign 汇总列表（含 campaign_name/revenue/payout/profit/
-        clicks/conversions/cr/margin），覆盖 analytics 消费的 top 30。
-        """
-        cache_key = ("agg", str(aid), ds, de)
-        if cache_key in self._agg_cache:
-            return self._agg_cache[cache_key]
-        yms = self._ym_range(ds, de)
-        cur = self._current_ym()
-        closed = [y for y in yms if y < cur]
-        mtot = self._month_closed_totals(aid, closed)  # 已结月营收（排名用，快）
-        cands = list(mtot.keys())
-        if not cands:
-            return []
-        names = self._campaign_meta(cands)
-
-        # 先按已结月营收排名，取 top-N 用 report_hour_new 回填完整窗口（含缺口月+当前月+clicks）
-        ranked = sorted(
-            mtot.items(), key=lambda kv: self._f(kv[1].get("revenue")), reverse=True
-        )
-        top = [cid for cid, _ in ranked[: self.fill_top_n]]
-        fill = self._hour_fill(top, ds, de)
-
+    def _build_agg_rows(self, top, fill, fallback, names) -> list:
+        """按 campaign 名单构建聚合行（共享逻辑）。revenue/payout/conversions 优先 fill
+        (report_hour_new) 缺失回退 fallback(report_month 历史)。"""
         out = []
         for cid in top:
-            f = fill.get(cid) or mtot.get(cid, {})
-            rev = self._f(f.get("revenue"))
-            pay = self._f(f.get("payout"))
+            f = fill.get(cid) or {}
+            fb = fallback.get(cid) or {}
+            rev = self._f(f.get("revenue")) or self._f(fb.get("revenue"))
+            pay = self._f(f.get("payout")) or self._f(fb.get("payout"))
             clk = self._f(f.get("clicks"))
-            conv = self._f(f.get("conversions"))
+            conv = self._f(f.get("conversions")) or self._f(fb.get("conversions"))
             cr = (conv / clk * 100) if clk > 0 else 0.0
             margin = ((rev - pay) / rev * 100) if rev > 0 else 0.0
             out.append({
@@ -867,9 +892,50 @@ class MysqlDataConnector:
                 "cr": round(cr, 4),
                 "margin": round(margin, 4),
             })
-        # 回填后按完整营收重排（当前月可能微调名次）
         out.sort(key=lambda x: x["revenue"], reverse=True)
         return out
+
+    def _agg_campaigns_by_advertiser(self, aid, ds, de) -> list:
+        """混合策略（修正+性能）：
+        - 历史已结月：report_month 排名（快，~0.2s）+ report_hour_new 回填 top-N 完整窗口。
+        - 当前月（未结账，report_month 无行）：campaign 表 Active 名单 + report_hour_new 真实营收。
+        营收一律来自 revenue 字段（report_hour_new 当前月 / report_month 已结月结算），不再用
+        report_month 当前月（空）做排名——原逻辑当前月 closed 为空直接返回 []，导致「本月按
+        campaign 拆分营收」全空。返回按营收降序 top-N（覆盖 analytics 消费的 top 30）。
+        """
+        yms = self._ym_range(ds, de)
+        cur = self._current_ym()
+        closed = [y for y in yms if y < cur]
+        if closed:
+            mtot = self._month_closed_totals(aid, closed)
+            if not mtot:
+                return []
+            ranked = sorted(
+                mtot.items(), key=lambda kv: self._f(kv[1].get("revenue")), reverse=True
+            )
+            top = [cid for cid, _ in ranked[: self.fill_top_n]]
+            fill = self._hour_fill(top, ds, de)
+            names = self._campaign_meta(top)
+            return self._build_agg_rows(top, fill, mtot, names)
+        # 当前月（未结账）：campaign 表 Active 名单 + report_hour_new 真实营收
+        try:
+            aid_int = int(aid)
+        except (TypeError, ValueError):
+            aid_int = aid
+        rows = self._query(
+            "SELECT id FROM campaign WHERE advertiser_id=%s AND status=1", (aid_int,))
+        act_ids = [str(r["id"]) for r in rows]
+        if not act_ids:
+            return []
+        fill = self._hour_fill(act_ids, ds, de)
+        if not fill:
+            return []
+        ranked = sorted(
+            fill.items(), key=lambda kv: self._f(kv[1].get("revenue")), reverse=True
+        )
+        top = [cid for cid, _ in ranked[: self.fill_top_n]]
+        names = self._campaign_meta(top)
+        return self._build_agg_rows(top, fill, {}, names)
 
     def _report_detail(self, params, page, page_size, ds, de) -> dict:
         """report_hour_new 日级明细（scoped campaign_ids，走索引极快）。
