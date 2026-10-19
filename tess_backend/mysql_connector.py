@@ -661,27 +661,37 @@ class MysqlDataConnector:
         de = params.get("date_end")
         if not aid or not ds or not de:
             return {"campaigns": [], "total": {}}
-        # 枚举该广告主旗下 campaign 名单：用 report_month（已结月，按 advertiser_id 索引，
-        # 全广告主仅 2.3W 行）取全量 campaign 名单（快，~0.2s）。严禁对 report_hour_new 按
-        # advertiser_id 整段扫描——大广告主 1200W+ 行会 20s+ 超时，拖死取数预算。当前进行月
-        # （report_month 不含）的 campaign 几乎无历史营收、不会进入 top-30 快照，故不补全。
-        closed = self._query_across(
+        # 1) 全量 campaign 名单：report_month 已结月（按 advertiser_id 索引，~0.2s）。
+        act_rows = self._query_across(
             "SELECT DISTINCT campaign_id FROM report_month WHERE advertiser_id=%s", (aid,))
-        act_ids = sorted({str(r["campaign_id"]) for r in closed})
-        meta = self._campaign_meta(act_ids)
-        yms = self._ym_range(ds, de)
-        cur = self._current_ym()
-        closed = [y for y in yms if y < cur]
-        mtot = self._month_closed_totals(aid, closed)
+        act_ids = sorted({str(r["campaign_id"]) for r in act_rows})
+        if not act_ids:
+            return {"campaigns": [], "total": {}}
+        # 2) 历史排名锚点：取最近 3 个已结月营收。本月（进行月）report_month 无行，必须用历史月
+        #   做排名，否则全部 campaign 营收=0 导致上层排序选不出头部（症状：广告主下钻「数据不足」）。
+        recent_rows = self._query_across(
+            "SELECT DISTINCT date FROM report_month WHERE advertiser_id=%s ORDER BY date DESC LIMIT 3", (aid,))
+        recent = [int(r["date"]) for r in recent_rows if r.get("date")]
+        mtot = self._month_closed_totals(aid, recent)
+        # 3) 只对头部 top-200 用 report_hour_new 回填本月真实营收（campaign_id IN 走索引，极快）。
+        #    直接对全量 4872 个 IN 回填实测 >30s 超时；限定 top-200 既快又保证本月活跃头部有真实值。
+        ranked = sorted(mtot.items(), key=lambda kv: self._f(kv[1].get("revenue")), reverse=True)
+        top_ids = [cid for cid, _ in ranked[:200]]
+        if not top_ids:  # 历史无已结月（全新广告主）→ 退回全量名单前 200，避免完全空
+            top_ids = act_ids[:200]
+        fill = self._hour_fill(top_ids, ds, de)
+        meta = self._campaign_meta(top_ids)
 
         campaigns = []
         tot_rev = tot_pay = 0.0
-        for cid in act_ids:
+        for cid in top_ids:
             m = meta.get(cid, {})
-            t = mtot.get(cid, {})
-            rev = self._f(t.get("revenue"))
-            pay = self._f(t.get("payout"))
-            conv = self._f(t.get("conversions"))
+            f = fill.get(cid) or {}
+            # 本月真实营收优先；无（本月无活动）则用历史已结月营收作近似，仅用于排序参考
+            rev = self._f(f.get("revenue")) or self._f(mtot.get(cid, {}).get("revenue"))
+            pay = self._f(f.get("payout")) or self._f(mtot.get(cid, {}).get("payout"))
+            conv = self._f(f.get("conversions")) or self._f(mtot.get(cid, {}).get("conversions"))
+            clk = self._f(f.get("clicks"))
             tot_rev += rev
             tot_pay += pay
             campaigns.append({
@@ -691,11 +701,11 @@ class MysqlDataConnector:
                 "revenue": round(rev, 4),
                 "payout": round(pay, 4),
                 "profit": round(rev - pay, 4),
-                "clicks": 0,
+                "clicks": int(clk),
                 "conversions": int(conv),
                 "total": {
                     "revenue": round(rev, 4), "payout": round(pay, 4),
-                    "profit": round(rev - pay, 4), "clicks": 0, "conversions": int(conv),
+                    "profit": round(rev - pay, 4), "clicks": int(clk), "conversions": int(conv),
                 },
             })
         return {
