@@ -641,7 +641,8 @@ def _build_invoice_email_content(template: dict, inv_data: dict, body) -> tuple[
         "due_date": inv_data.get("due_date") or "",
     }
     html = _render_email_body(template.get("content") or "", ctx)
-    subject = (body.subject or "").strip() or (template.get("subject") or "").strip() or f"Invoice {ctx['invoice_number']}"
+    raw_subject = (body.subject or "").strip() or (template.get("subject") or "").strip() or f"Invoice {ctx['invoice_number']}"
+    subject = _render_email_body(raw_subject, ctx)
     if replaces:
         notice = (
             '<div style="margin:0 0 16px;padding:12px 16px;background:#fff7e6;'
