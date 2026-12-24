@@ -638,6 +638,7 @@ def _build_invoice_email_content(template: dict, inv_data: dict, body) -> tuple[
         "end_date": end_date,
         "service_period": service_period,
         "service_month": service_month,
+        "due_date": inv_data.get("due_date") or "",
     }
     html = _render_email_body(template.get("content") or "", ctx)
     subject = (body.subject or "").strip() or (template.get("subject") or "").strip() or f"Invoice {ctx['invoice_number']}"
