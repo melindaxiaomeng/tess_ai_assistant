@@ -555,12 +555,8 @@ class SendInvoiceEmailBody(BaseModel):
     subject: Optional[str] = Field(None, max_length=255)
 
 
-def _service_period_from_line_items(line_items: list) -> tuple[str, str]:
-    """从明细行的 business_month（YYYY-MM）推算服务起止日。
-
-    单月 2026-12 -> 2026-12-01, 2026-12-31；
-    跨多月取最早月月初到最晚月月末。无法解析时返回空串。
-    """
+def _parse_business_months(line_items: list) -> list[tuple[int, int]]:
+    """从明细行 business_month（YYYY-MM）解析出排序去重后的 (year, month) 列表。"""
     months = []
     for item in line_items or []:
         raw = str((item or {}).get("business_month") or "").strip()
@@ -570,11 +566,41 @@ def _service_period_from_line_items(line_items: list) -> tuple[str, str]:
         year, month = int(m.group(1)), int(m.group(2))
         if 1 <= month <= 12:
             months.append((year, month))
+    return sorted(set(months))
+
+
+def _service_period_from_line_items(line_items: list) -> tuple[str, str]:
+    """从明细行的 business_month（YYYY-MM）推算服务起止日。
+
+    单月 2026-12 -> 2026-12-01, 2026-12-31；
+    跨多月取最早月月初到最晚月月末。无法解析时返回空串。
+    """
+    months = _parse_business_months(line_items)
     if not months:
         return "", ""
-    y0, m0 = min(months)
-    y1, m1 = max(months)
+    y0, m0 = months[0]
+    y1, m1 = months[-1]
     return f"{y0:04d}-{m0:02d}-01", f"{y1:04d}-{m1:02d}-{calendar.monthrange(y1, m1)[1]:02d}"
+
+
+def _service_period_labels(line_items: list) -> tuple[str, str]:
+    """按月份展示服务周期，返回 (英文月份名, 数字 YYYY-MM)。
+
+    单月 2026-12 -> ('December 2026', '2026-12')
+    跨月同年 2026-10/2026-11 -> ('October – November 2026', '2026-10 – 2026-11')
+    跨年 2026-12/2027-01 -> ('December 2026 – January 2027', '2026-12 – 2027-01')
+    """
+    months = _parse_business_months(line_items)
+    if not months:
+        return "", ""
+    y0, m0 = months[0]
+    y1, m1 = months[-1]
+    num0, num1 = f"{y0:04d}-{m0:02d}", f"{y1:04d}-{m1:02d}"
+    if (y0, m0) == (y1, m1):
+        return f"{calendar.month_name[m0]} {y0}", num0
+    if y0 == y1:
+        return f"{calendar.month_name[m0]} – {calendar.month_name[m1]} {y1}", f"{num0} – {num1}"
+    return f"{calendar.month_name[m0]} {y0} – {calendar.month_name[m1]} {y1}", f"{num0} – {num1}"
 
 
 def _render_email_body(content: str, ctx: dict) -> str:
@@ -599,6 +625,7 @@ def _build_invoice_email_content(template: dict, inv_data: dict, body) -> tuple[
     client = inv_data.get("client") or {}
     replaces = (inv_data.get("replaces_invoice_number") or "").strip()
     start_date, end_date = _service_period_from_line_items(inv_data.get("line_items") or [])
+    service_period, service_month = _service_period_labels(inv_data.get("line_items") or [])
     ctx = {
         "external_id": inv_data.get("external_id") or body.external_id or "",
         "invoice_number": inv_data.get("invoice_number") or body.invoice_number or "",
@@ -609,6 +636,8 @@ def _build_invoice_email_content(template: dict, inv_data: dict, body) -> tuple[
         "replaces_invoice_number": replaces,
         "start_date": start_date,
         "end_date": end_date,
+        "service_period": service_period,
+        "service_month": service_month,
     }
     html = _render_email_body(template.get("content") or "", ctx)
     subject = (body.subject or "").strip() or (template.get("subject") or "").strip() or f"Invoice {ctx['invoice_number']}"
