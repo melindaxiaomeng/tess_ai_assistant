@@ -932,6 +932,42 @@ def bridge_send_invoice_email(
     return {"ok": True, **rec}
 
 
+class MarkInvoiceEmailSentBody(BaseModel):
+    invoice_id: int
+    external_id: Optional[str] = Field(None, max_length=100)
+    invoice_number: Optional[str] = Field(None, max_length=50)
+
+
+@router.post("/invoice-bridge/mark-invoice-email-sent")
+def bridge_mark_invoice_email_sent(
+    body: MarkInvoiceEmailSentBody,
+    request: Request,
+    x_platform_id: Optional[str] = Header(default="", alias="X-Platform-Id"),
+):
+    """手动确认发票邮件已发送（运营自己发了邮件、未走本平台发信时）。
+
+    只写一条 manual 发送记录，不真发邮件、不需要 SMTP 配置；
+    用于消除「待发送」红点，并在 Records 页显示「Sent」标记。按 invoice_id 幂等。
+    """
+    _require_config()
+    user = _operator(request, x_platform_id or None)
+    platform = (x_platform_id or "").strip().lower()
+    existing = _read_mail_sends(platform, invoice_id=str(body.invoice_id))
+    if existing:
+        return {"ok": True, "already_sent": True, "record": existing[0]}
+    rec = {
+        "platform": platform,
+        "invoice_id": body.invoice_id,
+        "external_id": body.external_id or "",
+        "invoice_number": body.invoice_number or "",
+        "manual": True,
+        "operator": _operator_name(user),
+        "sent_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    _append_mail_send(rec)
+    return {"ok": True, **rec}
+
+
 @router.post("/invoice-bridge/approval-callback")
 async def bridge_approval_callback(request: Request):
     """接收发票平台审核结果回调（APPROVED / REJECTED）。
