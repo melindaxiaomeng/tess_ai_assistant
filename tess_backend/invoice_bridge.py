@@ -28,6 +28,7 @@ verify_integration_request 完全一致（±300s 防重放）。
 """
 
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -554,6 +555,28 @@ class SendInvoiceEmailBody(BaseModel):
     subject: Optional[str] = Field(None, max_length=255)
 
 
+def _service_period_from_line_items(line_items: list) -> tuple[str, str]:
+    """从明细行的 business_month（YYYY-MM）推算服务起止日。
+
+    单月 2026-12 -> 2026-12-01, 2026-12-31；
+    跨多月取最早月月初到最晚月月末。无法解析时返回空串。
+    """
+    months = []
+    for item in line_items or []:
+        raw = str((item or {}).get("business_month") or "").strip()
+        m = re.match(r"^(\d{4})-(\d{2})$", raw)
+        if not m:
+            continue
+        year, month = int(m.group(1)), int(m.group(2))
+        if 1 <= month <= 12:
+            months.append((year, month))
+    if not months:
+        return "", ""
+    y0, m0 = min(months)
+    y1, m1 = max(months)
+    return f"{y0:04d}-{m0:02d}-01", f"{y1:04d}-{m1:02d}-{calendar.monthrange(y1, m1)[1]:02d}"
+
+
 def _render_email_body(content: str, ctx: dict) -> str:
     """轻量占位符替换：兼容 [!#key] / $[!#key] / {{key}} 三种写法，未知占位符原样保留。"""
     if not content:
@@ -575,6 +598,7 @@ def _build_invoice_email_content(template: dict, inv_data: dict, body) -> tuple[
     """
     client = inv_data.get("client") or {}
     replaces = (inv_data.get("replaces_invoice_number") or "").strip()
+    start_date, end_date = _service_period_from_line_items(inv_data.get("line_items") or [])
     ctx = {
         "external_id": inv_data.get("external_id") or body.external_id or "",
         "invoice_number": inv_data.get("invoice_number") or body.invoice_number or "",
@@ -583,6 +607,8 @@ def _build_invoice_email_content(template: dict, inv_data: dict, body) -> tuple[
         "currency": inv_data.get("currency") or body.currency or "",
         "date": time.strftime("%Y-%m-%d"),
         "replaces_invoice_number": replaces,
+        "start_date": start_date,
+        "end_date": end_date,
     }
     html = _render_email_body(template.get("content") or "", ctx)
     subject = (body.subject or "").strip() or (template.get("subject") or "").strip() or f"Invoice {ctx['invoice_number']}"
