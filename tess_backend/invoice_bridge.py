@@ -631,6 +631,69 @@ def bridge_mail_sends(
     return {"items": _read_mail_sends((x_platform_id or "").strip().lower(), external_id.strip(), invoice_id.strip())}
 
 
+@router.get("/invoice-bridge/pending-send-notices")
+def bridge_pending_send_notices(
+    request: Request,
+    x_platform_id: Optional[str] = Header(default="", alias="X-Platform-Id"),
+):
+    """待发送发票通知（站内红点 + 通知中心），归属「业务平台提交人」。
+
+    归属口径：用当前登录人 email 匹配发票台账 created_by_user.email —— 即开票时
+    SSO 按提交人 email 匹配到的发票平台成员（匹配不到则回退 bp_operator，不会串人）。
+    待发送条件：有 external_id + APPROVED + ACTIVE + 尚无邮件发送记录。
+    动态计算：审批通过即出现、发邮件后自动消失，无需额外通知表或状态维护。
+    """
+    _require_config()
+    user = _operator(request, x_platform_id or None)
+    email = str(user.get("email") or "").strip().lower()
+    platform = (x_platform_id or "").strip().lower()
+    params = {
+        "platform": platform,
+        "approval_status": "APPROVED",
+        "status": "ACTIVE",
+        "page": 1,
+        "page_size": 100,
+    }
+    items = []
+    page = 1
+    while True:
+        params["page"] = page
+        data = _signed_request("GET", "/api/integrations/ledger", None, params=params)
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            data = data["data"]
+        batch = (data.get("items") or []) if isinstance(data, dict) else []
+        items.extend(batch)
+        if not batch or page >= (data.get("total_pages") or 1):
+            break
+        page += 1
+
+    # 已发邮件的发票集合（invoice_id / external_id 双匹配，防前端传参差异）
+    sends = _read_mail_sends(platform)
+    sent_inv = {str(s.get("invoice_id")) for s in sends if s.get("invoice_id") is not None}
+    sent_ext = {str(s.get("external_id") or "") for s in sends if s.get("external_id")}
+
+    notices = []
+    for inv in items:
+        ext = str(inv.get("external_id") or "").strip()
+        cb = inv.get("created_by_user") or {}
+        cb_email = str(cb.get("email") or "").strip().lower()
+        if not ext or not email or cb_email != email:
+            continue
+        if str(inv.get("id")) in sent_inv or ext in sent_ext:
+            continue
+        notices.append({
+            "invoice_id": inv.get("id"),
+            "external_id": ext,
+            "invoice_number": inv.get("invoice_number"),
+            "client_name": inv.get("client_full_name") or inv.get("client_short_name") or "",
+            "total_amount": inv.get("total_amount"),
+            "currency": inv.get("currency"),
+            "issue_date": inv.get("issue_date"),
+            "replaces_invoice_number": inv.get("replaces_invoice_number"),
+        })
+    return {"count": len(notices), "items": notices}
+
+
 @router.post("/invoice-bridge/preview-invoice-email")
 def bridge_preview_invoice_email(
     body: SendInvoiceEmailBody,
