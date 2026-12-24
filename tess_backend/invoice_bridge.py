@@ -697,8 +697,8 @@ def bridge_pending_send_notices(
 
     归属口径：用当前登录人 email 匹配发票台账 created_by_user.email —— 即开票时
     SSO 按提交人 email 匹配到的发票平台成员（匹配不到则回退 bp_operator，不会串人）。
-    待发送条件：有 external_id + APPROVED + ACTIVE + 尚无邮件发送记录，
-    且开票日期晚于 2026-12-23（仅提醒新流程发票）。
+    待发送条件：APPROVED + ACTIVE + 尚无邮件发送记录，
+    且开票日期晚于 2026-12-23（仅提醒新流程发票；含直接在发票系统开具、无 external_id 的票）。
     动态计算：审批通过即出现、发邮件后自动消失，无需额外通知表或状态维护。
     """
     NOTICE_ISSUE_DATE_AFTER = "2026-12-23"
@@ -739,9 +739,9 @@ def bridge_pending_send_notices(
         ext = str(inv.get("external_id") or "").strip()
         cb = inv.get("created_by_user") or {}
         cb_email = str(cb.get("email") or "").strip().lower()
-        if not ext or not email or cb_email != email:
+        if not email or cb_email != email:
             continue
-        if str(inv.get("id")) in sent_inv or ext in sent_ext:
+        if str(inv.get("id")) in sent_inv or (ext and ext in sent_ext):
             continue
         notices.append({
             "invoice_id": inv.get("id"),
