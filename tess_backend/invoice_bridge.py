@@ -376,9 +376,12 @@ def bridge_invoice_ledger(
     page_size: int = 10,
     x_platform_id: Optional[str] = Header(default="", alias="X-Platform-Id"),
 ):
-    """正式发票台账（发票平台 InvoicesView 同源数据）：验登录态 → 签名转发，按平台业务组隔离。"""
+    """正式发票台账（发票平台 InvoicesView 同源数据）：验登录态 → 签名转发，按平台业务组隔离。
+
+    Records 只显示当前登录人创建的发票：按登录人 email 匹配 created_by_user.email。
+    """
     _require_config()
-    _operator(request, x_platform_id or None)
+    user = _operator(request, x_platform_id or None)
     params = {
         "status": status,
         "approval_status": approval_status,
@@ -392,6 +395,9 @@ def bridge_invoice_ledger(
     }
     if x_platform_id:
         params["platform"] = x_platform_id.strip().lower()
+    email = str(user.get("email") or "").strip().lower()
+    if email:
+        params["created_by_email"] = email
     return _signed_request("GET", "/api/integrations/ledger", None, params=params)
 
 
